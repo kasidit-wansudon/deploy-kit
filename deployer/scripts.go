@@ -16,10 +16,11 @@ if ! mkdir "$lock" 2>/dev/null; then
 	fi
 	exit 1
 fi
-trap 'rm -rf "$lock"' EXIT
+# Somebody may have removed a lock that hung, and taken it.
+trap '[ "$(cat "$lock/pid" 2>/dev/null)" != $$ ] || rm -rf "$lock"' EXIT
 trap 'exit 1' HUP INT TERM PIPE
-echo "$2" >"$lock/owner"
 echo $$ >"$lock/pid"
+echo "$2" >"$lock/owner"
 echo locked
 cat >/dev/null
 `
@@ -92,14 +93,22 @@ ln -s "$src" "$dst"
 `
 
 const stepScript = `
-cd -P "$1/$2" || exit 1
+cd "$1" && cd -P "$2" || exit 1 # $2 may be absolute, see switchScript
 export DEPLOY_PATH="$1" RELEASE="$3" REVISION="$4"
 exec sh -ec "$5"
 `
 
 // rename(2) replaces the link in one step, "ln -sfn" would remove it first.
 // GNU and busybox call the option for that -T, BSD and macOS -h.
+//
+// $2 is where the link was or shall go, "" removes it. $3 is the release that
+// is given up: when current points elsewhere by now, somebody else has deployed.
 const switchScript = `
+live=$(readlink "$1/current")
+if [ -n "$3" ] && [ "$live" != "$3" ] && [ "$live" != "$2" ]; then
+	echo "current was pointed to ${live:-nothing} by somebody else and stays so" >&2
+	exit 1
+fi
 if [ -z "$2" ]; then
 	rm -f "$1/current"
 	exit

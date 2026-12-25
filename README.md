@@ -4,7 +4,7 @@
 
 - **Nothing changes until everything is built.** All servers build in parallel. If one build fails, no server is switched.
 - **All or none.** After the switch every server is asked for its health. If one is not healthy, all of them go back to what they had, are restarted and checked again.
-- **One deploy at a time.** The lock lives in the ssh connection: when your laptop goes to sleep in the middle, the lock disappears with it.
+- **One deploy at a time.** The lock lives in the ssh connection: when `deploy` is killed, the lock goes with it.
 - **Nothing to install on the server** except `git`, `tar` and what your build needs.
 
 ## Try it
@@ -93,7 +93,7 @@ ssh is the program you already have, so `~/.ssh/config`, agents, jump hosts and 
 4. Run `run_once` on the first server.
 5. Point `current` to the new release everywhere. This is one `rename`, there is no moment without a link. Then run `after_switch`.
 6. Ask `health_check.url` up to `retries` times, spread over `timeout`.
-7. Healthy: delete old releases, keep `releases_keep`. Not healthy, a failed `after_switch`, a lost connection or Ctrl-C: link back, run `after_switch` again, check again. If that fails too, the message starts with `ROLLBACK FAILED`.
+7. Healthy: delete old releases, keep `releases_keep`. Not healthy, a failed `after_switch`, a lost connection or Ctrl-C: link back, run `after_switch` again, check again. If that fails too, the message starts with `ROLLBACK FAILED`. A server on which somebody else has moved `current` meanwhile is left alone.
 8. Tell Slack or DingTalk (`dingtalk_webhook`, and `dingtalk_secret` for signed robots). A chat that does not answer never fails a deploy.
 
 Settings worth knowing:
@@ -101,7 +101,7 @@ Settings worth knowing:
 - **`shared`**: `storage/` with a slash is a directory and is created. A path without one is a file such as `.env`; it must be on the server before the first deploy. What the repository has at that path is copied to `shared/` the first time.
 - **Steps** run with `sh -e` in the release directory and see `$RELEASE`, `$REVISION` and `$DEPLOY_PATH`. Each may take `step_timeout`, 15 minutes by default.
 - **`expect_body: "{revision}"`** requires the commit in the answer. It catches the deploy that looks fine because the old process is still running. The commit is in the file `REVISION` of every release.
-- **`{host}`** in the health check address asks each server itself instead of the load balancer.
+- **`{host}`** in the health check address asks each server itself instead of the load balancer. It is the `host` of `deploy.yaml`, and the question comes from the machine that runs `deploy`, so the port must be reachable from there.
 - **`${NAME}`** in `notify` comes from the environment. Not set is an error, set but empty switches that chat off.
 
 ## Limits
@@ -111,6 +111,7 @@ Settings worth knowing:
 - For a moment some servers run the new release and others the old one.
 - A rollback does not touch the database. Write migrations that the old code can live with.
 - After Ctrl-C or a timeout, a step may go on for a while on the server although ssh is gone.
+- When a laptop falls asleep or the network breaks, the server is not told, and the lock stays until `sshd` gives up. With `ClientAliveInterval 15` in its configuration that takes a minute, by default it can take hours. The refused deploy says whose lock it is; `rm -r deploy.lock` in `deploy_path` frees it.
 - nginx should pass `$realpath_root`, not `$document_root`, to php-fpm. Otherwise opcache may keep old files under the same path.
 - Files marked `export-ignore` in `.gitattributes`, submodules and Git LFS content are not in the release.
 - Runs on macOS and Linux. No Windows, no containers.

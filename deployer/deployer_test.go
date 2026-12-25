@@ -238,7 +238,7 @@ func TestBuildFailureOnOneServerChangesNothing(t *testing.T) {
 	f.commit(map[string]string{"v2": ""})
 	start := time.Now()
 	err := f.deploy()
-	wantError(t, err, "nothing was changed", "b: step", "exit status 1")
+	wantError(t, err, "no server was switched", "b: step", "exit status 1")
 	if took := time.Since(start); took > 20*time.Second || strings.Contains(err.Error(), "a: ") {
 		t.Errorf("a should be stopped quietly when b fails, took %s: %v", took, err)
 	}
@@ -329,12 +329,16 @@ func TestRollbackThatFailsIsLoud(t *testing.T) {
 	f := newFarm(t, "a", "b")
 	f.commit(nil)
 	f.deployOK()
+	f.env.AfterSwitch = []string{`echo "$RELEASE" >> "$DEPLOY_PATH/restarts"`}
 	// b goes down as soon as the new release is live there.
-	f.write("hosts/b.hook", `case $command in *current.new*releases/20260411_100200*) after="touch $root/down";; esac
+	f.write("hosts/b.hook", `case $command in *current.new*"'releases/20260411_100200' ''"*) after="touch $root/down";; esac
 [ -e "$root/down" ] && exit 255`)
 	f.commit(map[string]string{"broken": ""})
 	wantError(t, f.deploy(), "ROLLBACK FAILED", "b: ssh failed or lost the connection", "because of")
 	f.wantLive("a", "20260411_100100") // a is not given up because of b
+	if got := f.read("hosts/a/restarts"); !strings.HasSuffix(got, "20260411_100100") {
+		t.Errorf("a was not restarted: %q", got)
+	}
 }
 
 func TestConnectionLostWhileSwitching(t *testing.T) {
@@ -342,7 +346,7 @@ func TestConnectionLostWhileSwitching(t *testing.T) {
 	f.commit(nil)
 	f.deployOK()
 	// b switches, but the answer never arrives.
-	f.write("hosts/b.hook", `case $command in *current.new*releases/20260411_100200*) sh -c "$command"; exit 255;; esac`)
+	f.write("hosts/b.hook", `case $command in *current.new*"'releases/20260411_100200' ''"*) sh -c "$command"; exit 255;; esac`)
 	f.commit(map[string]string{"v2": ""})
 	wantError(t, f.deploy(), "rolled back", "lost the connection")
 	f.wantLive("a", "20260411_100100")
@@ -421,7 +425,7 @@ func TestLockEndsWithTheConnection(t *testing.T) {
 
 func TestInterrupt(t *testing.T) {
 	for _, tc := range []struct{ name, step, want string }{
-		{"while building", "build", "nothing was changed"},
+		{"while building", "build", "no server was switched"},
 		{"while waiting for health", "health", "rolled back"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -440,13 +444,13 @@ func TestInterrupt(t *testing.T) {
 				f.env.HealthCheck.Timeout = time.Minute
 				var once sync.Once
 				slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if strings.Contains(f.live("a"), "100200") {
+					if strings.Contains(f.live(r.URL.Path), "100200") {
 						once.Do(interrupt)
 						<-r.Context().Done()
 					}
 				}))
 				defer slow.Close()
-				f.env.HealthCheck.URL, f.env.HealthCheck.ExpectBody = slow.URL, ""
+				f.env.HealthCheck.URL, f.env.HealthCheck.ExpectBody = slow.URL+"/{host}", ""
 			}
 			f.clock = f.clock.Add(time.Minute)
 			start := time.Now()
@@ -482,7 +486,7 @@ func TestSwitchIsAtomic(t *testing.T) {
 	f.write("hosts/x/releases/2/page", "x")
 	h := f.deployer().hosts[0]
 	swap := func(to string) {
-		if _, err := h.read(context.Background(), switchScript, dir, "releases/"+to); err != nil {
+		if _, err := h.read(context.Background(), switchScript, dir, "releases/"+to, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -605,6 +609,78 @@ func TestNotification(t *testing.T) {
 	wantError(t, f.deploy(), "rolled back")
 	if !strings.Contains(got, "deploy to production failed") || !strings.Contains(got, "status 500 instead of 200") {
 		t.Errorf("sent %s", got)
+	}
+}
+
+// Tools like Deployer and Capistrano leave an absolute link behind.
+func TestTakingOverFromAnotherTool(t *testing.T) {
+	f := newFarm(t, "a")
+	f.write("hosts/a/releases/41/REVISION", "old")
+	f.must(os.Symlink(filepath.Join(f.root, "hosts/a/releases/41"), filepath.Join(f.root, "hosts/a/current")))
+	f.env.AfterSwitch = []string{`pwd >> "$DEPLOY_PATH/restarts"`}
+	f.commit(map[string]string{"broken": ""})
+	wantError(t, f.deploy(), "rolled back to the previous release")
+	if got := f.read("hosts/a/restarts"); !strings.HasSuffix(got, "/releases/41") {
+		t.Errorf("the old release was not restarted: %q", got)
+	}
+}
+
+// A laptop wakes up, its deploy fails, and a colleague has deployed meanwhile.
+func TestRollbackLeavesANewerDeployAlone(t *testing.T) {
+	f := newFarm(t, "a", "b")
+	f.commit(nil)
+	f.deployOK()
+	f.env.AfterSwitch = []string{`case $DEPLOY_PATH in */a) ln -s releases/20260411_100900 x; mv -fh x "$DEPLOY_PATH/current" 2>/dev/null || mv -Tf x "$DEPLOY_PATH/current"; false;; esac`}
+	f.commit(map[string]string{"v2": ""})
+	wantError(t, f.deploy(), "ROLLBACK FAILED", "a: ", "releases/20260411_100900 by somebody else")
+	f.wantLive("a", "20260411_100900")
+	f.wantLive("b", "20260411_100100")
+}
+
+func TestLockOfSomebodyElseStays(t *testing.T) {
+	f := newFarm(t, "local")
+	dir := filepath.Join(f.root, "hosts", "x")
+	h := f.deployer().hosts[0]
+	release, err := h.lock(context.Background(), dir, "sleeping laptop", func(error) {})
+	f.must(err)
+	f.must(os.RemoveAll(filepath.Join(dir, "deploy.lock"))) // by hand, because it hung
+	second, err := h.lock(context.Background(), dir, "colleague", func(error) {})
+	f.must(err)
+	release()
+	if got := f.read("hosts/x/deploy.lock/owner"); got != "colleague" {
+		t.Errorf("the lock belongs to %q", got)
+	}
+	second()
+	f.noLocks()
+}
+
+func TestUnpackingThatFailsIsNoticed(t *testing.T) {
+	f := newFarm(t, "local")
+	h := f.deployer().hosts[0]
+	f.must(os.MkdirAll(filepath.Join(f.root, "x/releases"), 0o755))
+	f.git("init", "-q", "--bare", filepath.Join(f.root, "x/repo"))
+	if _, err := h.read(context.Background(), extractScript, filepath.Join(f.root, "x"), "1", strings.Repeat("0", 40)); err == nil {
+		t.Error("an empty release would have gone live")
+	}
+}
+
+func TestSSHArguments(t *testing.T) {
+	h := &host{Server: Server{Host: "web1", User: "deploy", Port: 2222, SSHKey: "~/key"}, ssh: []string{"ssh", "-F", "x"}}
+	got := strings.Join(h.command(context.Background(), "exit 0", "it's").Args, " ")
+	// Without BatchMode ssh would ask for a password and wait for ever.
+	for _, want := range []string{"ssh -F x ", " -o BatchMode=yes ", " -p 2222 -l deploy -i ~/key ", ` -- web1 'sh' '-c' 'exit 0' 'deploy' 'it'\''s'`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q is not in %s", want, got)
+		}
+	}
+}
+
+func TestIPv6Address(t *testing.T) {
+	d := &Deployer{}
+	for name, want := range map[string]string{"local": "localhost", "web1": "web1", "2001:db8::1": "[2001:db8::1]"} {
+		if got := d.address(&host{Server: Server{Host: name}}); got != want {
+			t.Errorf("%s: %s", name, got)
+		}
 	}
 }
 

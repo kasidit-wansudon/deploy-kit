@@ -16,8 +16,8 @@ import (
 	"github.com/kasidit-wansudon/deploy-kit/notifier"
 )
 
-// undoTime is what a rollback gets for its shell commands. It runs also after
-// Ctrl-C, so it needs a limit of its own.
+// undoTime is what a rollback gets for its shell commands, without the health
+// check. It runs also after Ctrl-C, so it needs a limit of its own.
 const undoTime = 5 * time.Minute
 
 // Deployer works on one environment.
@@ -122,30 +122,7 @@ func (d *Deployer) State(ctx context.Context) ([]ServerState, error) {
 	return states, err
 }
 
-// each runs f for all servers at the same time. The first failure stops the
-// others, and only real failures are reported.
-func (d *Deployer) each(ctx context.Context, f func(ctx context.Context, i int, h *host) error) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	stopped := errors.New("stopped because another server failed")
-	errs := make([]error, len(d.hosts))
-	var wg sync.WaitGroup
-	for i, h := range d.hosts {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := f(ctx, i, h); err != nil && !errors.Is(err, stopped) {
-				errs[i] = fmt.Errorf("%s: %w", h.name(), err)
-				cancel(stopped)
-			}
-		}()
-	}
-	wg.Wait()
-	return errors.Join(errs...)
-}
-
-// all is each without stopping early: a rollback on one server must not be
-// given up because it failed on another one.
+// all runs f for all servers at the same time and waits for every one.
 func (d *Deployer) all(ctx context.Context, f func(ctx context.Context, i int, h *host) error) error {
 	errs := make([]error, len(d.hosts))
 	var wg sync.WaitGroup
@@ -160,6 +137,25 @@ func (d *Deployer) all(ctx context.Context, f func(ctx context.Context, i int, h
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// each is all, but the first failure stops the others, and only real failures
+// are reported. Not for a rollback: that must not be given up on one server
+// because it failed on another one.
+func (d *Deployer) each(ctx context.Context, f func(ctx context.Context, i int, h *host) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stopped := errors.New("stopped because another server failed")
+	return d.all(ctx, func(ctx context.Context, i int, h *host) error {
+		err := f(ctx, i, h)
+		if errors.Is(err, stopped) {
+			return nil
+		}
+		if err != nil {
+			cancel(stopped)
+		}
+		return err
+	})
 }
 
 func (d *Deployer) say(format string, args ...any) { fmt.Fprintf(d.out, "==> "+format+"\n", args...) }
@@ -230,17 +226,24 @@ func (d *Deployer) Run(ctx context.Context, commit string, rollback bool) error 
 			_, err := h.read(ctx, removeScript, d.env.DeployPath, name)
 			return err
 		})
-		return d.finish(ctx, start, name, revision, fmt.Errorf("nothing was changed: %w", err))
+		return d.finish(ctx, start, name, revision, fmt.Errorf("no server was switched: %w", err))
 	}
 
 	d.say("switching to %s", name)
-	target := func(int) string { return "releases/" + name }
-	revisions := func(int) string { return revision }
-	if err := d.goLive(ctx, d.each, target, revisions); err != nil {
+	target := "releases/" + name
+	err = d.each(ctx, func(ctx context.Context, _ int, h *host) error {
+		return d.link(ctx, h, target, "")
+	})
+	if err == nil {
+		err = d.each(ctx, func(ctx context.Context, _ int, h *host) error {
+			return d.restart(ctx, h, target, revision)
+		})
+	}
+	if err != nil {
 		if !rollback {
 			return d.finish(ctx, start, name, revision, fmt.Errorf("%s stays live although it failed: %w", name, err))
 		}
-		return d.finish(ctx, start, name, revision, d.goBack(ctx, before, err))
+		return d.finish(ctx, start, name, revision, d.goBack(ctx, target, before, err))
 	}
 
 	d.undo(ctx, func(ctx context.Context, i int, h *host) error {
@@ -321,49 +324,52 @@ func (d *Deployer) steps(ctx context.Context, h *host, steps []string, target, r
 	return nil
 }
 
-type spread func(context.Context, func(context.Context, int, *host) error) error
-
-// goLive moves the link on all servers, runs after_switch and waits until the
-// health check is satisfied.
-func (d *Deployer) goLive(ctx context.Context, run spread, target, revision func(i int) string) error {
-	err := run(ctx, func(ctx context.Context, i int, h *host) error {
-		_, err := h.read(ctx, switchScript, d.env.DeployPath, target(i))
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	return run(ctx, func(ctx context.Context, i int, h *host) error {
-		if target(i) == "" {
-			return nil
-		}
-		if err := d.steps(ctx, h, d.env.AfterSwitch, target(i), revision(i)); err != nil {
-			return err
-		}
-		if d.env.HealthCheck == nil {
-			return nil
-		}
-		return d.env.HealthCheck.wait(ctx, d.address(h), revision(i))
-	})
+// link points current to target. With from it does so only where from is still
+// live, or target already.
+func (d *Deployer) link(ctx context.Context, h *host, target, from string) error {
+	_, err := h.read(ctx, switchScript, d.env.DeployPath, target, from)
+	return err
 }
 
+// restart runs after_switch and waits until the health check is satisfied.
+func (d *Deployer) restart(ctx context.Context, h *host, target, revision string) error {
+	if err := d.steps(ctx, h, d.env.AfterSwitch, target, revision); err != nil {
+		return err
+	}
+	if d.env.HealthCheck == nil {
+		return nil
+	}
+	return d.env.HealthCheck.wait(ctx, d.address(h), revision)
+}
+
+// address is what {host} stands for in a URL.
 func (d *Deployer) address(h *host) string {
-	if h.Host == "local" {
+	switch {
+	case h.Host == "local":
 		return "localhost"
+	case strings.Contains(h.Host, ":"): // IPv6
+		return "[" + h.Host + "]"
 	}
 	return h.Host
 }
 
 // goBack restores the links that were there before. It also touches servers
 // whose switch failed: after a lost connection nobody knows how far it came.
-func (d *Deployer) goBack(ctx context.Context, before []ServerState, reason error) error {
+func (d *Deployer) goBack(ctx context.Context, failed string, before []ServerState, reason error) error {
 	d.say("failed: %v", reason)
 	d.say("rolling back")
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTime)
+	limit := undoTime
+	if d.env.HealthCheck != nil {
+		limit += d.env.HealthCheck.Timeout
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	defer cancel()
-	err := d.goLive(ctx, d.all,
-		func(i int) string { return before[i].Target },
-		func(i int) string { return before[i].revision() })
+	err := d.all(ctx, func(ctx context.Context, i int, h *host) error {
+		if err := d.link(ctx, h, before[i].Target, failed); err != nil || before[i].Target == "" {
+			return err
+		}
+		return d.restart(ctx, h, before[i].Target, before[i].revision())
+	})
 	if err != nil {
 		return fmt.Errorf("ROLLBACK FAILED, look at the servers now: %w\nthe deploy failed because of: %w", err, reason)
 	}
@@ -418,9 +424,14 @@ func (d *Deployer) Rollback(ctx context.Context, to string) error {
 		return err
 	}
 	d.say("%s: switching back to %s", d.envName, to)
-	err = d.goLive(ctx, d.all, func(int) string { return "releases/" + to }, func(int) string { return revision })
+	err = d.all(ctx, func(ctx context.Context, _ int, h *host) error {
+		if err := d.link(ctx, h, "releases/"+to, ""); err != nil {
+			return err
+		}
+		return d.restart(ctx, h, "releases/"+to, revision)
+	})
 	if err != nil {
-		err = fmt.Errorf("%s is live, but: %w", to, err)
+		err = fmt.Errorf("switching back to %s: %w", to, err)
 	}
 	return d.finish(ctx, start, to, revision, err)
 }
