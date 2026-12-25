@@ -46,7 +46,7 @@ PasswordAuthentication no
 `, port, f.root))
 	server := exec.Command(sshd, "-D", "-e", "-f", filepath.Join(f.root, "sshd_config"))
 	f.must(server.Start())
-	t.Cleanup(func() { server.Process.Kill(); server.Wait() })
+	t.Cleanup(func() { _ = server.Process.Kill(); _ = server.Wait() })
 	waitFor(t, func() bool {
 		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
@@ -83,7 +83,8 @@ PasswordAuthentication no
 			t.Fatal("cannot find the ssh client")
 		}
 		var pid int
-		fmt.Sscan(string(out), &pid)
+		_, err = fmt.Sscan(string(out), &pid)
+		f.must(err)
 		f.must(syscall.Kill(pid, syscall.SIGKILL))
 		select {
 		case <-lost:

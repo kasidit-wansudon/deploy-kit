@@ -71,7 +71,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprint(stdout, usage)
 			return 0
 		}
-		fmt.Fprintf(stderr, "unknown command %q\n\n%s", command, usage)
+		if command != "" {
+			fmt.Fprintf(stderr, "unknown command %q\n\n", command)
+		}
+		fmt.Fprint(stderr, usage)
 		return 2
 	}
 	err := fs.Parse(args)

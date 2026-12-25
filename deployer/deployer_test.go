@@ -70,7 +70,7 @@ func newFarm(t *testing.T, hosts ...string) *farm {
 		if err != nil {
 			w.WriteHeader(404)
 		}
-		w.Write(data)
+		_, _ = w.Write(data)
 	}))
 	t.Cleanup(f.web.Close)
 
@@ -297,7 +297,7 @@ func TestProcessThatWasNotRestartedIsNoticed(t *testing.T) {
 	f := newFarm(t, "a")
 	old := f.commit(nil)
 	f.deployOK()
-	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, old) }))
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, old) }))
 	defer stale.Close()
 	f.env.HealthCheck.URL = stale.URL
 	f.commit(map[string]string{"v2": ""})
@@ -547,6 +547,20 @@ func TestObsolete(t *testing.T) {
 	if got := strings.Join(obsolete(r, 2), " "); got != "4 3 2" { // 1 is live after a rollback
 		t.Errorf("got %q", got)
 	}
+}
+
+func TestRollbackNeedsTheReleaseOnEveryServer(t *testing.T) {
+	states := []ServerState{
+		{Server: "a", Releases: []Release{{Name: "1", OK: true, Revision: "one"}, {Name: "2", OK: true}, {Name: "3", OK: true, Live: true}}},
+		{Server: "b", Releases: []Release{{Name: "1", OK: true, Revision: "one"}, {Name: "3", OK: true, Live: true}}},
+	}
+	to := ""
+	if revision, err := pickRollback(states, &to); err != nil || to != "1" || revision != "one" {
+		t.Errorf("got %q %q %v", to, revision, err)
+	}
+	to = "2"
+	_, err := pickRollback(states, &to)
+	wantError(t, err, "2 is not a healthy release on every server")
 }
 
 func TestClockGoingBackwards(t *testing.T) {

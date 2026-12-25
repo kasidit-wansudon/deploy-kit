@@ -121,7 +121,7 @@ Settings worth knowing:
 go test -race ./...
 ```
 
-They run the real shell scripts with real git. Several "servers" are directories behind a stand-in for `ssh`, which can also drop the connection at a bad moment; one test deploys through a real `sshd` on localhost and is skipped where `sshd` is missing. Slack and DingTalk are local fakes written from their public documentation: no message was sent to the real services. The Laravel, Node.js and Go files in `examples/` are checked for validity, not run against real servers.
+They run the real shell scripts with real git. Several "servers" are directories behind a stand-in for `ssh`, which can also drop the connection at a bad moment; one test deploys through a real `sshd` on localhost and is skipped where `sshd` is missing. Slack and DingTalk are local fakes written from their public documentation: no message was sent to the real services. The tests were run on macOS, once more with `dash` and GNU coreutils in place of its own `sh` and tools, but not on a Linux machine. The Laravel, Node.js and Go files in `examples/` are checked for validity, not run against real servers.
 
 ## Related
 
