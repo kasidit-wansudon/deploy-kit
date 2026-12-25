@@ -194,8 +194,7 @@ func (d *Deployer) begin(ctx context.Context) (context.Context, []ServerState, f
 	}
 	me, _ := os.Hostname()
 	owner := fmt.Sprintf("%s@%s since %s", os.Getenv("USER"), me, d.now().UTC().Format(time.RFC3339))
-	err = d.each(ctx, func(c context.Context, i int, h *host) (err error) {
-		// The lock belongs to the whole run, so it hangs on ctx, not on c.
+	err = d.each(ctx, func(ctx context.Context, i int, h *host) (err error) {
 		releases[i], err = h.lock(ctx, d.env.DeployPath, owner, cancel)
 		return err
 	})

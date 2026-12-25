@@ -233,10 +233,15 @@ func TestBuildFailureOnOneServerChangesNothing(t *testing.T) {
 	f := newFarm(t, "a", "b")
 	f.commit(nil)
 	f.deployOK()
-	f.env.BuildSteps = []string{`case $DEPLOY_PATH in */b) false; esac; echo done`}
+	f.env.BuildSteps = []string{`case $DEPLOY_PATH in */b) false;; *) sleep 30;; esac`}
 	f.env.RunOnce = []string{`touch "$DEPLOY_PATH/migrated"`}
 	f.commit(map[string]string{"v2": ""})
-	wantError(t, f.deploy(), "nothing was changed", "b: step", "exit status 1")
+	start := time.Now()
+	err := f.deploy()
+	wantError(t, err, "nothing was changed", "b: step", "exit status 1")
+	if took := time.Since(start); took > 20*time.Second || strings.Contains(err.Error(), "a: ") {
+		t.Errorf("a should be stopped quietly when b fails, took %s: %v", took, err)
+	}
 	for _, h := range []string{"a", "b"} {
 		f.wantLive(h, "20260411_100100")
 		if f.read("hosts/"+h+"/migrated") != "missing" {
