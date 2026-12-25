@@ -1,0 +1,34 @@
+project: my-laravel-app
+releases_keep: 5
+
+environments:
+  production:
+    servers:
+      - { host: 203.0.113.10, user: deploy }
+      - { host: 203.0.113.11, user: deploy }
+    deploy_path: /var/www/my-app
+    repo: git@github.com:org/my-app.git
+    branch: main
+    # Kept in /var/www/my-app/shared. .env must be there before the first
+    # deploy; storage/ is filled from the repository.
+    shared: [.env, storage/]
+    build_steps:
+      - composer install --no-dev --optimize-autoloader --no-interaction
+      - npm ci && npm run build
+      - php artisan config:cache
+      - php artisan route:cache
+      - php artisan view:cache
+    # On 203.0.113.10 only, while the old release still answers: the old code
+    # must be able to live with the new tables.
+    run_once:
+      - php artisan migrate --force
+    after_switch:
+      - sudo systemctl reload php8.4-fpm # allow exactly this in sudoers
+      - php artisan queue:restart
+    health_check:
+      url: "http://{host}/up"
+      timeout: 30s
+      retries: 5
+    notify:
+      slack_webhook: "${SLACK_WEBHOOK}"
+      dingtalk_webhook: "${DINGTALK_WEBHOOK}"

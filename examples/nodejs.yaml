@@ -1,0 +1,22 @@
+project: my-node-api
+
+environments:
+  production:
+    servers:
+      - { host: api1.example.com, user: deploy, ssh_key: ~/.ssh/deploy }
+    deploy_path: /srv/api
+    repo: git@github.com:org/api.git
+    shared: [.env]
+    build_steps:
+      - npm ci
+      - npm run build
+      - npm prune --omit=dev
+    after_switch:
+      # The app is started once by hand with: pm2 start /srv/api/current/ecosystem.config.js
+      # reload keeps old workers until the new ones listen (cluster mode only).
+      - pm2 startOrReload "$DEPLOY_PATH/current/ecosystem.config.js"
+    health_check:
+      # /health answers {"revision":"..."} from the REVISION file it read at
+      # start, so a process that was not restarted does not count as healthy.
+      url: "http://{host}:3000/health"
+      expect_body: "{revision}"

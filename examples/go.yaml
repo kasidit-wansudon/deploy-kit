@@ -1,0 +1,16 @@
+project: my-go-service
+
+environments:
+  staging:
+    servers:
+      - { host: staging.example.com, user: deploy }
+    deploy_path: /srv/svc
+    repo: git@github.com:org/svc.git
+    branch: develop
+    build_steps:
+      - CGO_ENABLED=0 go build -trimpath -ldflags "-X main.revision=$REVISION" -o bin/svc ./cmd/svc
+    after_switch:
+      - sudo systemctl restart svc # ExecStart=/srv/svc/current/bin/svc
+    health_check:
+      url: "http://{host}:8080/healthz"
+      expect_body: "{revision}"
