@@ -465,6 +465,21 @@ func TestInterrupt(t *testing.T) {
 	}
 }
 
+func TestInterruptWhileAServerDoesNotAnswer(t *testing.T) {
+	f := newFarm(t, "a")
+	f.write("hosts/a.hook", `touch "$root/asked"; sleep 30`)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	go func() {
+		waitFor(t, func() bool { return f.read("asked") != "missing" })
+		cancel(errors.New("interrupted"))
+	}()
+	start := time.Now()
+	wantError(t, f.deployer().Run(ctx, "", true), "interrupted")
+	if took := time.Since(start); took > 20*time.Second {
+		t.Errorf("took %s", took)
+	}
+}
+
 func TestStepTimeout(t *testing.T) {
 	f := newFarm(t, "a")
 	f.env.StepTimeout = time.Second
